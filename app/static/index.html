@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Semantic LLM Cache & API Gateway</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --red: #ef4444; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 1.75rem; }
+    .subtitle { color: var(--muted); margin-bottom: 24px; font-size: 0.95rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .card { background: var(--card); border-radius: 12px; padding: 16px; border: 1px solid #334155; }
+    .metric-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .metric-value { font-size: 1.6rem; font-weight: 700; margin-top: 6px; color: var(--accent); }
+    .input-wrap { position: relative; display: flex; gap: 10px; margin-bottom: 12px; }
+    input[type="text"] { flex: 1; padding: 12px 14px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: var(--text); font-size: 1rem; }
+    button { padding: 12px 20px; border-radius: 10px; border: none; background: var(--accent); color: #0f172a; font-weight: 700; cursor: pointer; }
+    button:hover { opacity: 0.9; }
+    #suggestions { position: absolute; top: 48px; left: 0; right: 110px; background: #1e293b; border: 1px solid #475569; border-radius: 8px; z-index: 10; display: none; overflow: hidden; }
+    .suggestion-item { padding: 10px 14px; cursor: pointer; font-size: 0.9rem; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; }
+    .suggestion-item:hover { background: #334155; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+    .EXACT_HIT { background: rgba(34,197,94,0.2); color: var(--green); }
+    .SEMANTIC_HIT { background: rgba(56,189,248,0.2); color: var(--accent); }
+    .MISS { background: rgba(245,158,11,0.2); color: var(--amber); }
+    .log-entry { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-top: 12px; }
+    .log-meta { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 0.85rem; color: var(--muted); margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Semantic LLM Cache &amp; API Gateway</h1>
+    <p class="subtitle">Custom LRU Cache (DLL + HashMap) &bull; Bloom Filter &bull; Token Bucket Rate Limiter &bull; Trie + Min-Heap Autocomplete</p>
+
+    <div class="grid">
+      <div class="card"><div class="metric-label">Cache Hit Rate</div><div class="metric-value" id="m-hit-rate">0%</div></div>
+      <div class="card"><div class="metric-label">Avg Hit Latency</div><div class="metric-value" id="m-hit-lat">0 ms</div></div>
+      <div class="card"><div class="metric-label">Avg Miss Latency</div><div class="metric-value" id="m-miss-lat">0 ms</div></div>
+      <div class="card"><div class="metric-label">Est. Cost Saved</div><div class="metric-value" id="m-saved">$0.00</div></div>
+      <div class="card"><div class="metric-label">Active LRU Entries</div><div class="metric-value" id="m-entries">0</div></div>
+    </div>
+
+    <div class="card">
+      <div class="input-wrap">
+        <input id="promptInput" type="text" placeholder="Ask something (e.g. How does a Bloom Filter work?)..." autocomplete="off" />
+        <button id="sendBtn">Send</button>
+        <div id="suggestions"></div>
+      </div>
+      <div id="outputLog"></div>
+    </div>
+  </div>
+
+  <script>
+    const input = document.getElementById("promptInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const suggestionsBox = document.getElementById("suggestions");
+    const outputLog = document.getElementById("outputLog");
+
+    async function refreshMetrics() {
+      const res = await fetch("/v1/metrics");
+      const m = await res.json();
+      document.getElementById("m-hit-rate").textContent = m.cache_hit_rate_percent + "%";
+      document.getElementById("m-hit-lat").textContent = m.avg_cache_hit_latency_ms + " ms";
+      document.getElementById("m-miss-lat").textContent = m.avg_llm_miss_latency_ms + " ms";
+      document.getElementById("m-saved").textContent = "$" + m.estimated_api_cost_saved_usd.toFixed(4);
+      document.getElementById("m-entries").textContent = m.active_lru_entries;
+    }
+
+    input.addEventListener("input", async () => {
+      const q = input.value.trim();
+      if (q.length < 2) { suggestionsBox.style.display = "none"; return; }
+      const res = await fetch(`/v1/autocomplete?q=${encodeURIComponent(q)}&k=5`);
+      const data = await res.json();
+      if (!data.suggestions.length) { suggestionsBox.style.display = "none"; return; }
+      suggestionsBox.innerHTML = data.suggestions.map(s =>
+        `<div class="suggestion-item" onclick="selectSuggestion('${s.prompt.replace(/'/g, "\'")}')">
+          <span>${s.prompt}</span><span style="color:#94a3b8">freq: ${s.frequency}</span>
+        </div>`
+      ).join("");
+      suggestionsBox.style.display = "block";
+    });
+
+    window.selectSuggestion = (text) => {
+      input.value = text;
+      suggestionsBox.style.display = "none";
+      input.focus();
+    };
+
+    async function sendPrompt() {
+      const prompt = input.value.trim();
+      if (prompt.length < 2) return;
+      suggestionsBox.style.display = "none";
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch("/v1/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.detail || "Request failed");
+        } else {
+          const entry = document.createElement("div");
+          entry.className = "log-entry";
+          entry.innerHTML = `
+            <div class="log-meta">
+              <span class="badge ${data.cache_status}">${data.cache_status}</span>
+              <span>Latency: <strong>${data.latency_ms} ms</strong></span>
+              <span>Similarity: <strong>${data.similarity_score}</strong></span>
+              ${data.matched_prompt ? `<span>Matched: <em>"${data.matched_prompt}"</em></span>` : ""}
+            </div>
+            <div><strong>Prompt:</strong> ${prompt}</div>
+            <div style="margin-top:6px;color:#cbd5e1;"><strong>Response:</strong> ${data.response}</div>
+          `;
+          outputLog.prepend(entry);
+          await refreshMetrics();
+        }
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener("click", sendPrompt);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") sendPrompt(); });
+    refreshMetrics();
+  </script>
+</body>
+</html>
